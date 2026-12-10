@@ -14,7 +14,10 @@
 //   This endpoint solves both: it reads the Admin API (all statuses, real
 //   inventory numbers) server-side and the client overlays it on every load.
 //
-// SOURCES, in order of preference
+// SOURCES  (2026-12-10: Regla is primary — see buildPayload)
+//   0) Regla web service   — stock per Vörunúmer, for every product whose SKU
+//                            is known (netlify/lib/catalog-skus.js or Shopify).
+// Shopify sources, in order of preference (SKU discovery + fallback figure)
 //   1) Shopify Admin API   — needs SHOPIFY_STORE_DOMAIN + SHOPIFY_ADMIN_TOKEN
 //                            (same env vars oos-data.js already uses).
 //                            Sees DRAFT/ARCHIVED products too.
@@ -41,6 +44,7 @@
 //   costs one upstream fetch. Stock does not need to be second-accurate.
 
 const regla = require('../lib/regla');
+const CATALOG_SKUS = require('../lib/catalog-skus');
 
 const SHOPIFY_API_VERSION = '2024-10';
 const CACHE_TTL_MS = 5 * 60 * 1000;   // in-process
@@ -199,9 +203,20 @@ async function fromPublicFeed() {
 async function buildPayload() {
   const storeDomain = process.env.SHOPIFY_STORE_DOMAIN;
   const adminToken = process.env.SHOPIFY_ADMIN_TOKEN;
+  const reglaOn = regla.configured() &&
+    String(process.env.REGLA_STOCK || 'on').toLowerCase() !== 'off';
+
+  // ── Regla first (2026-12-10) ───────────────────────────────────────────
+  // Stock is read straight from the Regla web service. Shopify is only used
+  // to learn SKUs of products not in CATALOG_SKUS and as the fallback figure
+  // for SKUs Regla does not hold (or holds without stock control). Both are
+  // fetched in parallel; a Shopify failure no longer breaks the endpoint
+  // while Regla answers.
+  const reglaP = reglaOn ? regla.stock().catch((e) => ({ __error: e.message })) : Promise.resolve(null);
+
   let result = null;
   let adminError = null;
-
+  let shopifyError = null;
   if (storeDomain && adminToken) {
     try {
       result = await fromAdminApi(storeDomain, adminToken);
@@ -211,35 +226,48 @@ async function buildPayload() {
   } else {
     adminError = 'SHOPIFY_STORE_DOMAIN / SHOPIFY_ADMIN_TOKEN not set';
   }
-
-  if (!result) result = await fromPublicFeed();
+  if (!result) {
+    try {
+      result = await fromPublicFeed();
+    } catch (err) {
+      shopifyError = err.message;
+      result = { source: 'none', stock: {} };
+    }
+  }
 
   for (const [h, snap] of Object.entries(OFF_FEED_SNAPSHOT)) {
     if (result.stock[h]) continue;
     result.stock[h] = { a: snap.q > 0 ? 1 : 0, q: snap.q, s: snap.s, k: snap.k, z: 1 };
   }
 
-  // ── Regla overlay (2026-09-24) ─────────────────────────────────────────
-  // When the Regla web service is configured, Regla is the stock authority
-  // for every product whose Vörunúmer (k) exists there with stock control on.
-  // Products missing from Regla keep the Shopify figure. Set REGLA_STOCK=off
-  // to disable without removing the credentials.
+  // Every catalogue product gets its SKU from the catalogue map, so Regla can
+  // be asked about it even when Shopify returned nothing for that handle.
+  for (const [h, sku] of Object.entries(CATALOG_SKUS)) {
+    const e = result.stock[h];
+    if (e) { if (!e.k) e.k = sku; }
+    else result.stock[h] = { a: null, q: null, s: null, k: sku };
+  }
+
   let reglaError, reglaApplied = 0;
-  if (regla.configured() && String(process.env.REGLA_STOCK || 'on').toLowerCase() !== 'off') {
-    try {
-      const rs = await regla.stock();
-      for (const handle of Object.keys(result.stock)) {
-        const e = result.stock[handle];
-        const hit = e && e.k ? rs[String(e.k).trim()] : null;
-        if (!hit || !hit.ctl || hit.q === null) continue;
-        e.q = hit.q;
-        e.a = hit.q > 0 ? 1 : 0;
-        e.r = 1;   // stock figure came from Regla
-        reglaApplied++;
-      }
-    } catch (err) {
-      reglaError = err.message;
+  const rs = await reglaP;
+  if (rs && rs.__error) reglaError = rs.__error;
+  else if (rs) {
+    for (const handle of Object.keys(result.stock)) {
+      const e = result.stock[handle];
+      const hit = e && e.k ? rs[String(e.k).trim()] : null;
+      if (!hit || !hit.ctl || hit.q === null) continue;
+      e.q = hit.q;
+      e.a = hit.q > 0 ? 1 : 0;
+      e.r = 1;   // stock figure came from Regla
+      reglaApplied++;
     }
+  }
+  if (!rs && !Object.keys(result.stock).length && shopifyError) throw new Error(shopifyError);
+
+  // Catalogue entries neither Regla nor Shopify could answer for: drop them,
+  // so the client leaves those products untouched (absence != sold out).
+  for (const h of Object.keys(result.stock)) {
+    if (result.stock[h].a === null) delete result.stock[h];
   }
 
   // The catalogue stores non-ASCII handles percent-encoded in product.url
@@ -254,7 +282,8 @@ async function buildPayload() {
 
   return {
     ok: true,
-    source: result.source + (reglaApplied ? '+regla' : ''),
+    source: (reglaApplied ? 'regla+' : '') + result.source,
+    shopifyError,
     reglaApplied: reglaApplied || undefined,
     reglaError,
     // Present when we wanted the Admin API but had to fall back: the portal
