@@ -52,6 +52,35 @@ const VARIANT_HANDLES = ['seidkarlinn-hunangskambur-250g'];
 
 let _cache = null;   // { at: epochMs, payload: {...} }
 
+// ── Catalogue products the public storefront feed cannot see (2026-12-10) ──
+// DRAFT/ARCHIVED products are not on /products.json, so while the Admin API
+// env vars are unset they were simply missing from the stock map and the
+// portal kept index.html's baked-in "Til á lager" — e.g. the bulk
+// freeze-dried fruit (Bláber 15kg, Jarðarber 5kg, Bananar 12kg), which are
+// 0 in Shopify. Snapshot from the Shopify Admin API on 2026-12-10:
+//   k = SKU (lets the Regla overlay below keep these live), q = qty then.
+// Only used for handles the live source did not return, so once
+// SHOPIFY_ADMIN_TOKEN is set the Admin API figures win automatically.
+const OFF_FEED_SNAPSHOT = {
+  'seidkarlinn-hafjalla-hunang-med-kamb-500g': { k: '1554', q: 0, s: 'DRAFT' },
+  'seidkarlinn-blaber-30g': { k: '1581', q: 120, s: 'DRAFT' },
+  'seidkarlinn-solber-30g': { k: '1583', q: 192, s: 'DRAFT' },
+  'jardarber-25g-seidkarlinn': { k: '1653', q: 267, s: 'DRAFT' },
+  'blaber-lifraen-15kg-seidkarlinn': { k: 'BLABER-15KG', q: 0, s: 'DRAFT' },
+  'jardarber-5kg-seidkarlinn': { k: 'JARDARBER-5KG', q: 0, s: 'DRAFT' },
+  'bananar-lifraenir-12kg-seidkarlinn': { k: 'BANANAR-12KG', q: 0, s: 'DRAFT' },
+  'naturavit-rosemary-water-100ml': { k: '1317', q: 0, s: 'ARCHIVED' },
+  'bath-brush-bamboo': { k: '1599', q: 0, s: 'ARCHIVED' },
+  'dental-floss-in-bamboo-case': { k: '1588', q: 46, s: 'DRAFT' },
+  'krg-pure-extract': { k: '1419', q: 0, s: 'DRAFT' },
+  'natural-multi-cleaner-pure-unscented-0-45l': { k: '1255', q: 5, s: 'DRAFT' },
+  'natural-multi-cleaner-fresh-citrus-0-45l': { k: '1256', q: 2, s: 'DRAFT' },
+  'natural-multi-cleaner-rose-garden-0-45l': { k: '1257', q: 2, s: 'DRAFT' },
+  'natural-multi-cleaner-nordic-forest-0-45l': { k: '1258', q: 0, s: 'DRAFT' },
+  'bucket-runny-orange-honey-10kg': { k: '1650', q: 1, s: 'DRAFT' },
+  'bucket-runny-pyrenees-honey-10kg': { k: '1651', q: 1, s: 'DRAFT' },
+};
+
 /* ── Source 1: Admin API (all product statuses) ─────────────────────────── */
 async function fromAdminApi(storeDomain, adminToken) {
   const endpoint = `https://${storeDomain}/admin/api/${SHOPIFY_API_VERSION}/graphql.json`;
@@ -98,7 +127,11 @@ async function fromAdminApi(storeDomain, adminToken) {
       if (!n || !n.handle) return;
       const tracked = n.tracksInventory !== false;
       const qty = typeof n.totalInventory === 'number' ? n.totalInventory : null;
-      const available = tracked ? (qty !== null && qty > 0) : true;
+      // Untracked DRAFT/ARCHIVED products with nothing on hand (the bulk
+      // freeze-dried fruit) are not sellable stock — show them sold out.
+      const available = tracked
+        ? (qty !== null && qty > 0)
+        : !(n.status !== 'ACTIVE' && !(qty > 0));
       const sku = n.variants?.edges?.[0]?.node?.sku || null;
       stock[n.handle] = { a: available ? 1 : 0, q: qty, s: n.status, k: sku };
     });
@@ -181,6 +214,11 @@ async function buildPayload() {
 
   if (!result) result = await fromPublicFeed();
 
+  for (const [h, snap] of Object.entries(OFF_FEED_SNAPSHOT)) {
+    if (result.stock[h]) continue;
+    result.stock[h] = { a: snap.q > 0 ? 1 : 0, q: snap.q, s: snap.s, k: snap.k, z: 1 };
+  }
+
   // ── Regla overlay (2026-09-24) ─────────────────────────────────────────
   // When the Regla web service is configured, Regla is the stock authority
   // for every product whose Vörunúmer (k) exists there with stock control on.
@@ -202,6 +240,16 @@ async function buildPayload() {
     } catch (err) {
       reglaError = err.message;
     }
+  }
+
+  // The catalogue stores non-ASCII handles percent-encoded in product.url
+  // (latero-flora%E2%84%A2-gh) while Shopify returns them decoded
+  // (latero-flora™-gh). Publish both spellings so the client lookup hits.
+  for (const key of Object.keys(result.stock)) {
+    if (!/[^\x00-\x7f]/.test(key)) continue;
+    const [h, v] = key.split('#');
+    const enc = encodeURIComponent(h) + (v ? '#' + v : '');
+    if (!result.stock[enc]) result.stock[enc] = result.stock[key];
   }
 
   return {
