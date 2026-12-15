@@ -342,6 +342,23 @@ async function defaultPaymentMethod() {
   if (ok && pm && typeof pm === 'object' && parseInt(pm.ID, 10) > 0) _defaultPm = prune(pm);
   return _defaultPm;
 }
+// All payment methods (Innheimtumáti) defined in Regla, e.g. "Reikn. og krafa A".
+let _pms = null;
+async function paymentMethods(force) {
+  if (_pms && !force) return _pms;
+  const { r } = await call('GetPaymentMethods', () => '');
+  const raw = r.GetPaymentMethodsResult && r.GetPaymentMethodsResult.PaymentMethod;
+  _pms = asArray(raw).filter((x) => x && typeof x === 'object' && parseInt(x.ID, 10) > 0).map(prune);
+  return _pms;
+}
+// Default for wholesale invoices: "Reikn. og krafa A" (2026-12-15).
+const DEFAULT_PM_NAME = /reikn.*krafa\s*a\b/i;
+async function paymentMethodById(id) {
+  const n = parseInt(id, 10);
+  const list = await paymentMethods().catch(() => []);
+  if (n > 0) return list.find((x) => parseInt(x.ID, 10) === n) || { ID: n };
+  return list.find((x) => DEFAULT_PM_NAME.test(String(x.Name || ''))) || null;
+}
 const hasPm = (c) => c && c.PaymentMethod && parseInt(c.PaymentMethod.ID, 10) > 0;
 
 // Full Regla customer record for an invoice, with a name and a payment
@@ -470,6 +487,8 @@ async function buildInvoice(order) {
     DiscountAmount: r2(discTotal),
     VatAmount: r2(vatTotal),
     Currency: { Code: 'ISK' },
+    // Shown in Regla as "Tilvísun, beiðni númer/nafn" (2026-12-15).
+    ElectronicInvoiceRequestor: `Heildsölupöntun ${order.id}`,
     Date: date,
     Type: 'Invoice',
     UniqueReference: String(order.id),
@@ -529,6 +548,6 @@ async function saveDraftInvoice(invoice, updateCustomer) {
 
 module.exports = {
   configured, login, soap, call, toXml, parseXml, products, stock,
-  productRecord, ensureCustomer, getCustomer, customerForInvoice, defaultPaymentMethod,
+  productRecord, ensureCustomer, getCustomer, customerForInvoice, defaultPaymentMethod, paymentMethods, paymentMethodById,
   buildInvoice, saveDraftInvoice, findSavedInvoice, cleanMessages, ktDigits,
 };

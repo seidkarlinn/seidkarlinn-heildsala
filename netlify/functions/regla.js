@@ -15,6 +15,8 @@
 //        -> saves each as a DRAFT invoice (saved, not issued) in Regla.
 //           Already-sent orders are skipped unless force:true.
 //           The customer is created in Regla first if it does not exist.
+//   { action: "settings" }                     -> Innheimtumáti settings + Regla's payment methods
+//   { action: "saveSettings", pmInvoice, pmCard } -> store them (ID, or null = default)
 //   { action: "resendOrder", order:{…}, allowNew? }
 //        -> deletes our old draft of that order in Regla and saves the
 //           current (edited) order as a new draft.
@@ -30,6 +32,7 @@ const regla = require('../lib/regla');
 
 const ADMIN_SECRET = process.env.CATALOG_ADMIN_SECRET || 'seid_catalog_2024';
 const LOG_KEY = 'ws_regla_log';
+const SETTINGS_KEY = 'ws_regla_settings';
 const MAX_ORDERS_PER_CALL = 8;   // keeps each call well inside the 10 s limit
 
 function resolveStore() {
@@ -79,6 +82,17 @@ async function searchCustomers(q) {
   return out;
 }
 
+// Innheimtumáti per order type (2026-12-15). pmInvoice null = "Reikn. og
+// krafa A" (found by name in Regla); pmCard null = the customer's own method.
+async function readSettings(store) {
+  try { const raw = await store.get(SETTINGS_KEY); return Object.assign({ pmInvoice: null, pmCard: null }, raw ? JSON.parse(raw) : {}); }
+  catch { return { pmInvoice: null, pmCard: null }; }
+}
+async function paymentMethodFor(o, settings) {
+  if (o.paidByCard) return settings.pmCard ? regla.paymentMethodById(settings.pmCard) : null;
+  return regla.paymentMethodById(settings.pmInvoice);
+}
+
 const UNPAID = new Set(['payment_failed', 'awaiting_payment']);
 
 async function orderStatuses(store) {
@@ -91,7 +105,7 @@ async function orderStatuses(store) {
 }
 
 // Build + save one order as a Regla draft and update the log entry in place.
-async function sendOne(o, log, wsStatus) {
+async function sendOne(o, log, wsStatus, settings) {
   // Unpaid / declined Teya card orders never become Regla invoices (2026-11-09).
   if (o.paidByCard && UNPAID.has((wsStatus[o.id] || ''))) return { id: o.id, status: 'invalid', messages: ['Kortagreiðsla ekki staðfest hjá Teya — ekki send'] };
   try {
@@ -103,6 +117,10 @@ async function sendOne(o, log, wsStatus) {
 
     const full = await regla.customerForInvoice(regla.ktDigits(o.kt), (o.customer && o.customer.nafn) || o.buyerName);
     invoice.Customer = full.customer;
+    // Invoice-level Innh.máti only: the customer's record in Regla is not
+    // changed for it (updateCustomer stays as customerForInvoice decided).
+    const pm = await paymentMethodFor(o, settings || {}).catch(() => null);
+    if (pm) invoice.Customer = { ...invoice.Customer, PaymentMethod: pm };
     const saved = await regla.saveDraftInvoice(invoice, full.patched);
     const entry = { ok: saved.ok, number: saved.number, at: new Date().toISOString(), amount: invoice.Amount, total: o.total != null ? o.total : undefined, messages: saved.messages.slice(0, 12) };
     if (saved.ok) log[o.id] = entry; else delete log[o.id];
@@ -284,6 +302,22 @@ exports.handler = async (event) => {
       return reply(200, { ok: true, results });
     }
 
+    if (action === 'settings') {
+      const store = resolveStore();
+      const settings = await readSettings(store);
+      const methods = (await regla.paymentMethods(true)).map((m) => ({ id: parseInt(m.ID, 10), name: m.Name || m.NameEnglish || String(m.ID) }));
+      const def = await regla.paymentMethodById(null);
+      return reply(200, { ok: true, settings, methods, defaultInvoice: def ? parseInt(def.ID, 10) : null });
+    }
+
+    if (action === 'saveSettings') {
+      const store = resolveStore();
+      const id = (v) => (parseInt(v, 10) > 0 ? parseInt(v, 10) : null);
+      const settings = { pmInvoice: id(body.pmInvoice), pmCard: id(body.pmCard), updatedAt: new Date().toISOString() };
+      await store.set(SETTINGS_KEY, JSON.stringify(settings));
+      return reply(200, { ok: true, settings });
+    }
+
     if (action === 'resendOrder') {
       // Re-send one order that changed after it was sent (2026-11-12):
       // delete our old draft in Regla, then save the current order as a new
@@ -303,7 +337,7 @@ exports.handler = async (event) => {
           messages: ['Drög nr. ' + prev.number + ' fundust ekki lengur í Geymdum reikningum — reikningurinn hefur líklega verið gefinn út eða eytt í Reglu. Ekkert sent.'] } });
       }
       delete log[o.id];
-      const res = await sendOne(o, log, await orderStatuses(store));
+      const res = await sendOne(o, log, await orderStatuses(store), await readSettings(store));
       if (res.status !== 'sent' && prev) log[o.id] = { ...prev, ok: false, failedResend: new Date().toISOString() };
       if (del.deleted.length) res.messages = ['Eldri drögum eytt í Reglu (nr. ' + del.deleted.join(', ') + ')'].concat(res.messages || []);
       await store.set(LOG_KEY, JSON.stringify(log));
@@ -317,11 +351,12 @@ exports.handler = async (event) => {
       const results = [];
       // Real order status lives in ws_orders (the client payload has none).
       const wsStatus = await orderStatuses(store);
+      const settings = await readSettings(store);
 
       for (const o of orders) {
         if (!o || !o.id) continue;
         if (!body.force && log[o.id] && log[o.id].ok && log[o.id].number) { results.push({ id: o.id, status: 'already' }); continue; }
-        results.push(await sendOne(o, log, wsStatus));
+        results.push(await sendOne(o, log, wsStatus, settings));
       }
 
       await store.set(LOG_KEY, JSON.stringify(log));
