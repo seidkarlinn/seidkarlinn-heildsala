@@ -239,8 +239,9 @@
     var o = findOrder(id);
     if (!o) { toast('Pöntun ' + id + ' fannst ekki', 4000); return; }
     var e = _log && _log[id];
-    if (!allowNew && !window.confirm('Senda ' + id + ' aftur í Reglu?\n\nEldri drögum' + (e && e.number ? ' (nr. ' + e.number + ')' : '') +
-      ' verður eytt úr Geymdum reikningum og núverandi pöntun (' + (typeof fmtISK === 'function' ? fmtISK(o.total || 0) : (o.total || 0) + ' ISK') + ') vistuð sem ný drög.')) return;
+    if (!window.confirm('Senda ' + id + ' aftur í Reglu sem drög?\n\nEldri drögum' + (e && e.number ? ' (nr. ' + e.number + ')' : '') +
+      ' verður eytt úr Geymdum reikningum ef þau eru þar enn, og núverandi pöntun (' + (typeof fmtISK === 'function' ? fmtISK(o.total || 0) : (o.total || 0) + ' ISK') + ') vistuð sem ný drög.')) return;
+    allowNew = true;
     var label = tag ? tag.textContent : '';
     if (tag) { tag.textContent = '⏳ Regla…'; tag.style.pointerEvents = 'none'; }
     api({ action: 'resendOrder', order: buildOrder(o), allowNew: !!allowNew }).then(function (j) {
@@ -272,7 +273,7 @@
       var changed = !!(e && e.number && changedSince(o, e));
       var state = !e || !e.number ? '' : (!e.ok ? 'failed' : changed ? 'changed' : 'ok');
       if (old && old.getAttribute('data-state') === state) return;
-      if (old) old.remove();
+      Array.prototype.forEach.call(c.querySelectorAll('.ws-regla-tag'), function (t) { t.remove(); });
       if (!state) return;
       var tag = document.createElement('span');
       tag.className = 'ws-regla-tag';
@@ -289,6 +290,15 @@
       }
       tag.addEventListener('click', function (ev) { ev.stopPropagation(); ev.preventDefault(); resendOrder(id, tag); });
       c.appendChild(tag);
+      if (state === 'ok') {
+        var rb = document.createElement('span');
+        rb.className = 'ws-regla-tag ws-regla-resend';
+        rb.textContent = '↻ Endursenda';
+        rb.title = 'Senda pöntunina aftur í Reglu sem drög';
+        rb.style.cssText = base + 'background:var(--green,#2f5d3a);color:#fff';
+        rb.addEventListener('click', function (ev) { ev.stopPropagation(); ev.preventDefault(); resendOrder(id, rb); });
+        c.appendChild(rb);
+      }
     });
   }
 
@@ -305,51 +315,7 @@
     b.innerHTML = '⇪ Senda í Reglu';
     b.addEventListener('click', function () { pushOrders(b); });
     anchor.parentNode.insertBefore(b, anchor.nextSibling);
-    var g = document.createElement('button');
-    g.id = 'wsReglaSetBtn';
-    g.className = 'adm-btn';
-    g.title = 'Innheimtumáti á drögum í Reglu';
-    g.innerHTML = '⚙ Innh.máti';
-    g.addEventListener('click', openSettings);
-    b.parentNode.insertBefore(g, b.nextSibling);
     if (_log) decorateOrders(); else loadLog();
-  }
-
-  /* ── Innheimtumáti (payment method on the Regla drafts) ─────────────────── */
-  function openSettings() {
-    var old = document.getElementById('wsReglaSettings');
-    if (old) old.remove();
-    var el = document.createElement('div');
-    el.id = 'wsReglaSettings';
-    el.style.cssText = 'position:fixed;inset:0;z-index:9999;background:rgba(20,14,8,.45);display:flex;align-items:center;justify-content:center;padding:16px';
-    el.innerHTML = '<div style="background:var(--paper,#faf6ee);color:var(--ink,#2a1f14);border-radius:12px;max-width:460px;width:100%;padding:1.25rem;box-shadow:0 20px 60px rgba(0,0,0,.25);font-family:var(--sans,system-ui)">' +
-      '<div style="font-family:var(--serif,Georgia);font-size:20px;font-weight:600;margin-bottom:.75rem">Regla — innheimtumáti</div>' +
-      '<div id="wsReglaSetBody" style="font-size:13px">⏳ Sæki innheimtumáta úr Reglu…</div></div>';
-    document.body.appendChild(el);
-    el.addEventListener('click', function (e) { if (e.target === el || e.target.id === 'wsReglaSetClose') el.remove(); });
-    var body = el.querySelector('#wsReglaSetBody');
-    api({ action: 'settings' }).then(function (j) {
-      if (!j || !j.ok) { body.innerHTML = '<div style="color:#B91C1C">Regla: ' + escH((j && j.error) || 'villa') + '</div><button class="adm-btn" id="wsReglaSetClose" style="margin-top:10px">Loka</button>'; return; }
-      var defName = (j.methods.find(function (m) { return m.id === j.defaultInvoice; }) || {}).name || 'Reikn. og krafa A';
-      function sel(id, cur, firstLabel) {
-        return '<select id="' + id + '" style="width:100%;padding:6px;margin:4px 0 12px;border:1px solid var(--paper3,#e8dfcf);border-radius:6px;background:#fff">' +
-          '<option value="">' + escH(firstLabel) + '</option>' +
-          j.methods.map(function (m) { return '<option value="' + m.id + '"' + (cur === m.id ? ' selected' : '') + '>' + escH(m.name) + '</option>'; }).join('') +
-          '</select>';
-      }
-      body.innerHTML =
-        '<label style="font-weight:600">Reikningsviðskipti</label>' + sel('wsPmInvoice', j.settings.pmInvoice, 'Sjálfgefið (' + defName + ')') +
-        '<label style="font-weight:600">Kortapantanir (Teya, þegar greiddar)</label>' + sel('wsPmCard', j.settings.pmCard, 'Innheimtumáti viðskiptamanns í Reglu') +
-        '<div style="color:var(--ink3,#7a6a58);font-size:12px;margin-bottom:12px">Gildir um drög sem send eru héðan í frá. Tilvísun (beiðni númer/nafn) fær „Heildsölupöntun &lt;nr.&gt;“.</div>' +
-        '<div style="display:flex;gap:8px;justify-content:flex-end"><button class="adm-btn" id="wsReglaSetClose">Hætta við</button>' +
-        '<button class="adm-btn" id="wsReglaSetSave" style="background:var(--green,#2f5d3a);color:#fff;border-color:var(--green,#2f5d3a)">Vista</button></div>';
-      body.querySelector('#wsReglaSetSave').addEventListener('click', function (ev) {
-        var b = ev.currentTarget; b.disabled = true; b.textContent = '⏳';
-        api({ action: 'saveSettings', pmInvoice: body.querySelector('#wsPmInvoice').value || null, pmCard: body.querySelector('#wsPmCard').value || null })
-          .then(function (r) { if (r && r.ok) { toast('Innheimtumáti vistaður'); el.remove(); } else { b.disabled = false; b.textContent = 'Vista'; toast('Regla: ' + ((r && r.error) || 'villa'), 7000); } })
-          .catch(function (e) { b.disabled = false; b.textContent = 'Vista'; toast('Regla: ' + e, 7000); });
-      });
-    }).catch(function (e) { body.innerHTML = '<div style="color:#B91C1C">Regla: ' + escH(String(e)) + '</div>'; });
   }
 
   /* ── customers ───────────────────────────────────────────────────────────────────── */
