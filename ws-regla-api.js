@@ -136,6 +136,9 @@
 
   function buildOrder(o) {
     var h = H();
+    // SKUs are laid onto the catalogue asynchronously (ws-vorunumer.js); make
+    // sure they are there before reading them (2026-12-15 resend bug).
+    try { if (typeof window._wsApplySkus === 'function') window._wsApplySkus(); } catch (e) {}
     var kt = h.kennitalaFor(o);
     return {
       id: o.id,
@@ -149,8 +152,12 @@
       customer: customerFor(kt),
       lines: (o.items || []).map(function (item) {
         var prod = h.findProduct(item.name);
+        var m = String((prod && prod.url) || item.url || '').match(/\/products\/([^\/?#]+)/);
+        var fixes = window._wsHandleFixes || window.WS_STOCK_HANDLE_FIXES || {};
         return {
-          sku: prod && prod.sku ? String(prod.sku) : '',
+          // item.sku (set by ✎ Breyta) → catalogue sku → server maps handle.
+          sku: item.sku ? String(item.sku) : prod && prod.sku ? String(prod.sku) : '',
+          handle: m ? (fixes[m[1]] || m[1]) : '',
           name: item.name,
           qty: parseInt(item.qty, 10) || 1,
           retail: prod ? h.iskNum(prod.price) : 0,

@@ -24,6 +24,7 @@
 //   appear in schema order, and anything out of order is silently dropped.
 //   FIELD_ORDER below is copied from the WSDL for the types we send.
 
+const CATALOG_SKUS = require('./catalog-skus');
 const URL_DEFAULT = 'https://regla.is/fibs/webservices2026/ReglaWebService.asmx';
 const NS = 'http://www.regla.is/WebServices2026/';
 
@@ -417,7 +418,15 @@ async function buildInvoice(order) {
   const defVat = parseFloat(process.env.REGLA_DEFAULT_VAT || '11');
 
   for (const l of order.lines || []) {
-    const sku = String(l.sku || '').trim();
+    // Client sku first; else the catalogue handle → SKU map (catalog-skus.js);
+    // else an exact product name match in Regla.
+    let sku = String(l.sku || '').trim();
+    if (!sku && l.handle) sku = String(CATALOG_SKUS[String(l.handle).trim()] || '');
+    if (!sku && l.name) {
+      const n = String(l.name).trim().toLowerCase();
+      const hit = Object.keys(cat.bySku).find((k) => String(cat.bySku[k].name || '').trim().toLowerCase() === n);
+      if (hit) sku = hit;
+    }
     const prod = sku && cat.bySku[sku];
     if (!prod) { errors.push(`Vörunúmer ${sku || '(vantar)'} finnst ekki í Reglu — ${l.name}`); continue; }
     const fullProd = await productRecord(sku);
